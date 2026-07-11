@@ -70,6 +70,19 @@ using android::base::StringPrintf;
 
 // TODO(b/346842318): Delete this function once we no longer need compatibility with < V.
 static bool should_use_fs_config([[maybe_unused]] const std::string& path) {
+    // Recovery adbd runs as shell on this target. For shell-writable scratch
+    // and decrypted storage paths, preserve normal DAC ownership inheritance
+    // instead of asking fs_config for root-owned metadata that shell adbd
+    // cannot apply with fchown().
+#if defined(__ANDROID_RECOVERY__)
+    if (getuid() != 0 &&
+        (path == "/tmp" || android::base::StartsWith(path, "/tmp/") ||
+         path == "/sdcard" || android::base::StartsWith(path, "/sdcard/") ||
+         path == "/data/media" || android::base::StartsWith(path, "/data/media/"))) {
+        return false;
+    }
+#endif
+
     // adbd_fs_config comes from the system, which means that it could be old. Old versions of
     // adbd_fs_config will rewrite the permissions unconditionally, which would prevent the host
     // permissions from ever being used. We can't check getuid() == 0 here to defend against old
@@ -275,14 +288,23 @@ static bool SendSyncFailErrno(borrowed_fd fd, const std::string& reason) {
     return SendSyncFail(fd, StringPrintf("%s: %s", reason.c_str(), strerror(errno)));
 }
 
+#if defined(__ANDROID_RECOVERY__)
+static constexpr size_t kRecoveryAdbPushThrottleBytes = 256 * 1024;
+static constexpr useconds_t kRecoveryAdbPushThrottleUs = 2000;
+#endif
+
 static bool handle_send_file_data(borrowed_fd s, unique_fd fd, uint32_t* timestamp,
-                                  CompressionType compression) {
+                                  CompressionType compression, const char* path) {
     syncmsg msg;
     Block buffer(SYNC_DATA_MAX);
     std::span<char> buffer_span(buffer.data(), buffer.size());
     std::variant<std::monostate, NullDecoder, BrotliDecoder, LZ4Decoder, ZstdDecoder>
             decoder_storage;
     Decoder* decoder = nullptr;
+#if defined(__ANDROID_RECOVERY__)
+    uint64_t total_output_bytes = 0;
+    size_t throttle_bytes = 0;
+#endif
 
     switch (compression) {
         case CompressionType::None:
@@ -306,14 +328,27 @@ static bool handle_send_file_data(borrowed_fd s, unique_fd fd, uint32_t* timesta
     }
 
     while (true) {
-        if (!ReadFdExactly(s, &msg.data, sizeof(msg.data))) return false;
+        if (!ReadFdExactly(s, &msg.data, sizeof(msg.data))) {
+#if defined(__ANDROID_RECOVERY__)
+            LOG(ERROR) << "recovery adb push: failed reading sync header for " << path
+                       << " after writing " << total_output_bytes << " bytes";
+#endif
+            return false;
+        }
 
         if (msg.data.id == ID_DONE) {
             *timestamp = msg.data.size;
             decoder->Finish();
         } else if (msg.data.id == ID_DATA) {
             Block block(msg.data.size);
-            if (!ReadFdExactly(s, block.data(), msg.data.size)) return false;
+            if (!ReadFdExactly(s, block.data(), msg.data.size)) {
+#if defined(__ANDROID_RECOVERY__)
+                LOG(ERROR) << "recovery adb push: failed reading DATA payload of "
+                           << msg.data.size << " bytes for " << path << " after writing "
+                           << total_output_bytes << " bytes";
+#endif
+                return false;
+            }
             decoder->Append(std::move(block));
         } else {
             SendSyncFail(s, "invalid data message");
@@ -331,9 +366,22 @@ static bool handle_send_file_data(borrowed_fd s, unique_fd fd, uint32_t* timesta
             // fd is -1 if the client is pushing with --dry-run.
             if (fd != -1) {
                 if (!WriteFdExactly(fd, output.data(), output.size())) {
+#if defined(__ANDROID_RECOVERY__)
+                    LOG(ERROR) << "recovery adb push: failed writing " << output.size()
+                               << " decoded bytes for " << path << " after "
+                               << total_output_bytes << " bytes";
+#endif
                     SendSyncFailErrno(s, "write failed");
                     return false;
                 }
+#if defined(__ANDROID_RECOVERY__)
+                total_output_bytes += output.size();
+                throttle_bytes += output.size();
+                if (throttle_bytes >= kRecoveryAdbPushThrottleBytes) {
+                    usleep(kRecoveryAdbPushThrottleUs);
+                    throttle_bytes = 0;
+                }
+#endif
             }
 
             if (result == DecodeResult::NeedInput) {
@@ -407,7 +455,7 @@ static bool handle_send_file(borrowed_fd s, const char* path, uint32_t* timestam
         }
     }
 
-    if (!handle_send_file_data(s, std::move(fd), timestamp, compression)) {
+    if (!handle_send_file_data(s, std::move(fd), timestamp, compression, path)) {
         goto fail;
     }
 

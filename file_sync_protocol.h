@@ -143,4 +143,8 @@ union syncmsg {
     sync_recv_v2 recv_v2_setup;
 };
 
+#if defined(__ANDROID_RECOVERY__)
+#define SYNC_DATA_MAX (8 * 1024)
+#else
 #define SYNC_DATA_MAX (64 * 1024)
+#endif
