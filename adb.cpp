@@ -31,6 +31,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <functional>
@@ -332,7 +333,7 @@ void send_connect(atransport* t) {
     // initialized to A_VERSION_MIN, this will be compatible with every
     // device.
     cp->msg.arg0 = A_VERSION;
-    cp->msg.arg1 = t->get_max_payload();
+    cp->msg.arg1 = std::min(t->get_max_payload(), get_adb_process_max_payload());
 
     std::string connection_str = get_connection_string();
     // Connect and auth packets are limited to MAX_PAYLOAD_V1 because we don't
@@ -406,6 +407,19 @@ void parse_banner(const std::string& banner, atransport* t) {
 
 static void handle_new_connection(atransport* t, apacket* p) {
     handle_offline(t);
+
+#if !ADB_HOST
+    // Lisa's recovery FunctionFS path needs host-to-device payloads to end in
+    // a short USB packet. A normal file-sync DATA record can be exactly 4096
+    // bytes, so advertise the already-proven 4000-byte ceiling for regular
+    // recovery adbd. Sideload minadbd uses its separate 5000-byte process
+    // ceiling, which also avoids exact 512-byte USB packet boundaries.
+    if (adb_device_banner != nullptr && strcmp(adb_device_banner, "recovery") == 0 &&
+        android::base::GetProperty("ro.product.device", "") == "lisa" &&
+        get_adb_process_max_payload() != 4000) {
+        set_adb_process_max_payload(4000);
+    }
+#endif
 
     t->update_version(p->msg.arg0, p->msg.arg1);
     std::string banner(p->payload.begin(), p->payload.end());

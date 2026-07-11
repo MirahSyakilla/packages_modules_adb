@@ -31,11 +31,28 @@
 #include "types.h"
 
 constexpr size_t MAX_PAYLOAD_V1 = 4 * 1024;
+#ifdef ADB_RECOVERY_MAX_PAYLOAD
+constexpr size_t MAX_PAYLOAD = ADB_RECOVERY_MAX_PAYLOAD;
+#elif defined(ADB_SYSTEM_MAX_PAYLOAD)
+constexpr size_t MAX_PAYLOAD = ADB_SYSTEM_MAX_PAYLOAD;
+#else
 constexpr size_t MAX_PAYLOAD = 1024 * 1024;
+#endif
+#ifdef ADB_RECOVERY_MAX_PAYLOAD
+static_assert(MAX_PAYLOAD > 1024, "ADB recovery max payload must be useful");
+#else
+static_assert(MAX_PAYLOAD >= MAX_PAYLOAD_V1, "ADB max payload must support v1 packets");
+#endif
 
 // When delayed acks are supported, the initial number of unacknowledged bytes we're willing to
 // receive on a socket before the other side should block.
+#ifdef ADB_INITIAL_DELAYED_ACK_BYTES
+constexpr size_t INITIAL_DELAYED_ACK_BYTES = ADB_INITIAL_DELAYED_ACK_BYTES;
+#elif defined(ADB_NO_DELAYED_ACK)
+constexpr size_t INITIAL_DELAYED_ACK_BYTES = 0;
+#else
 constexpr size_t INITIAL_DELAYED_ACK_BYTES = 32 * 1024 * 1024;
+#endif
 
 constexpr size_t LINUX_MAX_SOCKET_SIZE = 4194304;
 
@@ -228,6 +245,11 @@ void handle_offline(atransport* t);
 
 void send_connect(atransport* t);
 void send_tls_request(atransport* t);
+// Override the per-process ADB payload ceiling before transports start. This
+// lets recovery minadbd negotiate a smaller sideload maxdata without forcing
+// normal recovery adbd to use the same packet size.
+void set_adb_process_max_payload(size_t payload);
+size_t get_adb_process_max_payload();
 void send_ready(unsigned local, unsigned remote, atransport* t, uint32_t ack_bytes);
 
 void parse_banner(const std::string&, atransport* t);

@@ -67,12 +67,39 @@ unique_fd create_service_thread(const char* service_name, std::function<void(uni
     D("socketpair: (%d,%d)", s[0], s[1]);
 
 #if !ADB_HOST
+#if defined(__ANDROID_RECOVERY__)
+    auto cap_recovery_socket_buffers = [&](int bytes) {
+        adb_setsockopt(s[0], SOL_SOCKET, SO_SNDBUF, &bytes, sizeof(bytes));
+        adb_setsockopt(s[1], SOL_SOCKET, SO_SNDBUF, &bytes, sizeof(bytes));
+        adb_setsockopt(s[0], SOL_SOCKET, SO_RCVBUF, &bytes, sizeof(bytes));
+        adb_setsockopt(s[1], SOL_SOCKET, SO_RCVBUF, &bytes, sizeof(bytes));
+    };
+
+    if (strcmp(service_name, "sync") == 0) {
+        // Recovery USB on Lisa resets under sustained host-to-device bursts,
+        // but a single file-sync DATA record from the host is still 64 KiB.
+        // A 4 KiB socket buffer can deadlock the first split DATA record before
+        // the second WRTE is acknowledged. Keep enough room for one file-sync
+        // record while still avoiding the multi-megabyte burst window.
+        int recovery_buf = 64 * 1024;
+        cap_recovery_socket_buffers(recovery_buf);
+    } else if (strcmp(service_name, "sideload-host") == 0 ||
+               strcmp(service_name, "rescue-install") == 0) {
+        // Stock adb sideload-host serves 64 KiB blocks. Keep room for one
+        // complete block while recovery advertises 2048-byte maxdata; this
+        // yields exactly 32 packets per request without restoring the old
+        // multi-megabyte USB burst window.
+        int sideload_buf = 64 * 1024;
+        cap_recovery_socket_buffers(sideload_buf);
+    }
+#else
     if (strcmp(service_name, "sync") == 0) {
         // Set file sync service socket to maximum size
         int max_buf = LINUX_MAX_SOCKET_SIZE;
         adb_setsockopt(s[0], SOL_SOCKET, SO_SNDBUF, &max_buf, sizeof(max_buf));
         adb_setsockopt(s[1], SOL_SOCKET, SO_SNDBUF, &max_buf, sizeof(max_buf));
     }
+#endif
 #endif  // !ADB_HOST
 
     std::thread(service_bootstrap_func, service_name, func, unique_fd(s[1])).detach();

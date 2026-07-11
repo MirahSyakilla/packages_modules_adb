@@ -108,7 +108,23 @@ cc_defaults {
     cflags: [
         "-UADB_HOST",
         "-DADB_HOST=0",
+        // Lisa's DWC3/FunctionFS path can reset under 1 MiB ADB USB payloads
+        // while running the normal mtp+adb composite. Advertise a smaller
+        // system adbd maxdata so the host chunks pushes safely.
+        "-DADB_SYSTEM_MAX_PAYLOAD=262144",
     ],
+
+    target: {
+        recovery: {
+            cflags: [
+                // Compile enough packet headroom for Lisa minadbd's 5000-byte
+                // sideload payload. Normal Lisa recovery adbd applies its own
+                // 4000-byte process clamp before negotiating CNXN.
+                "-DADB_RECOVERY_MAX_PAYLOAD=5000",
+                "-DADB_NO_DELAYED_ACK",
+            ],
+        },
+    },
 
     shared_libs: [
         "libprocessgroup",
@@ -616,6 +632,8 @@ cc_library_static {
             ],
         },
         recovery: {
+            cflags: [
+            ],
             exclude_shared_libs: [
                 "adbd_flags_c_lib",
                 "libadb_pairing_auth",

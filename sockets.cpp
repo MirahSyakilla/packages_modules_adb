@@ -119,6 +119,10 @@ enum class SocketFlushResult {
     Completed,
 };
 
+#if defined(__ANDROID_RECOVERY__)
+static constexpr size_t kRecoveryClassicEarlyAckLimit = 64 * 1024;
+#endif
+
 static SocketFlushResult local_socket_flush_incoming(asocket* s) {
     D("LS(%u) %s: %zu bytes in queue", s->id, __func__, s->packet_queue.size());
     uint32_t bytes_flushed = 0;
@@ -151,7 +155,23 @@ static SocketFlushResult local_socket_flush_incoming(asocket* s) {
         } else {
             // Deferred acks aren't available, we should ask for more data as long as we have less
             // than a full packet left in our queue.
+#if defined(__ANDROID_RECOVERY__)
+            // Recovery uses a tiny service socket and 4 KiB ADB packets. A single
+            // file-sync DATA record can fill one WRTE exactly, leaving the host
+            // waiting to send DONE while the service waits to read it. Once bytes
+            // are accepted into the service socket, let the host send the next
+            // classic packet even if another full packet remains queued.
+            uint32_t unacked_bytes_flushed = bytes_flushed;
+            if (s->recovery_early_acked_bytes != 0 && bytes_flushed != 0) {
+                uint32_t already_acked = std::min<uint32_t>(bytes_flushed,
+                                                            s->recovery_early_acked_bytes);
+                s->recovery_early_acked_bytes -= already_acked;
+                unacked_bytes_flushed -= already_acked;
+            }
+            if (unacked_bytes_flushed != 0) {
+#else
             if (bytes_flushed != 0 && s->packet_queue.size() < MAX_PAYLOAD) {
+#endif
                 send_ready(s->id, s->peer->id, s->transport, 0);
             }
         }
@@ -252,7 +272,20 @@ static bool local_socket_flush_outgoing(asocket* s) {
 static int local_socket_enqueue(asocket* s, apacket::payload_type data) {
     D("LS(%d): enqueue %zu", s->id, data.size());
 
+    size_t data_size = data.size();
     s->packet_queue.append(std::move(data));
+
+#if defined(__ANDROID_RECOVERY__)
+    if (data_size != 0 && s->transport && s->peer && !s->available_send_bytes.has_value() &&
+        s->packet_queue.size() <= kRecoveryClassicEarlyAckLimit) {
+        // Keep one small classic-mode receive window open in recovery so split
+        // file-sync DATA/DONE records can complete without waiting for the
+        // service thread to consume the first full ADB packet.
+        s->recovery_early_acked_bytes += data_size;
+        send_ready(s->id, s->peer->id, s->transport, 0);
+    }
+#endif
+
     switch (local_socket_flush_incoming(s)) {
         case SocketFlushResult::Destroyed:
             return -1;
@@ -277,6 +310,16 @@ struct ClosingSocket {
     std::chrono::steady_clock::time_point begin;
 };
 
+#if defined(__ANDROID_RECOVERY__)
+// Sideload can leave a small amount of package data queued in the local
+// socket after the host finishes sending. The default 1s drain window can drop
+// those final bytes before minadbd has a chance to read them from the service
+// fd, corrupting large legacy sideload streams.
+static constexpr auto kCloseDrainTimeout = 30s;
+#else
+static constexpr auto kCloseDrainTimeout = 1s;
+#endif
+
 // The standard (RFC 1122 - 4.2.2.13) says that if we call close on a
 // socket while we have pending data, a TCP RST should be sent to the
 // other end to notify it that we didn't read all of its data. However,
@@ -300,7 +343,7 @@ static void deferred_close(unique_fd fd) {
             if (rc == -1 && errno == EAGAIN) {
                 // There's potentially more data to read.
                 auto duration = std::chrono::steady_clock::now() - socket_info->begin;
-                if (duration > 1s) {
+                if (duration > kCloseDrainTimeout) {
                     LOG(WARNING) << "timeout expired while reading data after flushing socket, closing";
                 } else {
                     return;
@@ -321,7 +364,7 @@ static void deferred_close(unique_fd fd) {
 
     fdevent* fde = fdevent_create(fd.release(), callback, socket_info);
     fdevent_add(fde, FDE_READ);
-    fdevent_set_timeout(fde, 1s);
+    fdevent_set_timeout(fde, kCloseDrainTimeout);
 }
 
 // be sure to hold the socket list lock when calling this

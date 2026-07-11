@@ -121,6 +121,15 @@ struct asocket {
 
     // Queue of data that we've received from our peer, and are waiting to write into fd.
     IOVector packet_queue;
+
+#if defined(__ANDROID_RECOVERY__)
+    // Classic ADB has only packet-level OKAY flow control. Recovery file-sync
+    // DATA records can span two WRTE packets, so recovery may pre-ack a small
+    // bounded amount of data to let the tail packet arrive. This counts bytes
+    // already covered by that pre-ack so the normal flush path does not ack the
+    // same payload twice.
+    size_t recovery_early_acked_bytes = 0;
+#endif
     // End Local socket fields
 
     // The number of bytes that have been acknowledged by the other end if delayed_ack is available.

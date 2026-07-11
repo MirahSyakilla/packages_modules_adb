@@ -61,8 +61,19 @@ using android::base::StringPrintf;
 // Not all USB controllers support operations larger than 16k, so don't go above that.
 // Also, each submitted operation does an allocation in the kernel of that size, so we want to
 // minimize our queue depth while still maintaining a deep enough queue to keep the USB stack fed.
+#if defined(__ANDROID_RECOVERY__)
+// Keep recovery's FunctionFS ingress shallow so the host cannot build a deep
+// burst backlog, but do not size the read buffer exactly to one ADB packet.
+// Lisa's recovery gadget can reset when a host-to-device WRTE lands exactly on
+// the 4 KiB ADB payload boundary; a larger userspace read buffer avoids making
+// that boundary an endpoint-sized read while classic OKAY flow still limits
+// traffic to one packet at a time.
+static constexpr size_t kUsbReadQueueDepth = 1;
+static constexpr size_t kUsbReadSize = 16384;
+#else
 static constexpr size_t kUsbReadQueueDepth = 8;
 static constexpr size_t kUsbReadSize = 16384;
+#endif
 
 static constexpr size_t kUsbWriteQueueDepth = 8;
 static constexpr size_t kUsbWriteSize = 16384;

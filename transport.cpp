@@ -77,6 +77,17 @@ static auto& transport_lock = *new std::recursive_mutex();
 static auto& pending_list = *new std::list<atransport*>();
 // TODO: unordered_map<TransportId, atransport*>
 static auto& transport_list = *new std::list<atransport*>();
+static size_t process_max_payload = MAX_PAYLOAD;
+
+void set_adb_process_max_payload(size_t payload) {
+    CHECK_GT(payload, 1024U);
+    CHECK_LE(payload, MAX_PAYLOAD);
+    process_max_payload = payload;
+}
+
+size_t get_adb_process_max_payload() {
+    return process_max_payload;
+}
 
 const char* const kFeatureShell2 = "shell_v2";
 const char* const kFeatureCmd = "cmd";
@@ -1177,7 +1188,7 @@ void atransport::HandleError(const std::string& error) {
 
 void atransport::update_version(int version, size_t payload) {
     protocol_version = std::min(version, A_VERSION);
-    max_payload = std::min(payload, MAX_PAYLOAD);
+    max_payload = std::min({payload, MAX_PAYLOAD, get_adb_process_max_payload()});
 }
 
 int atransport::get_protocol_version() const {
@@ -1239,7 +1250,9 @@ const FeatureSet& supported_features() {
             result.push_back(kFeatureDelayedAck);
         }
 #else
+#ifndef ADB_NO_DELAYED_ACK
         result.push_back(kFeatureDelayedAck);
+#endif
 #endif
         return result;
     }());
